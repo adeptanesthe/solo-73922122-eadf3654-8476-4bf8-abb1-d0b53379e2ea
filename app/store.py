@@ -81,6 +81,11 @@ class DictionaryStore:
         self._items: dict[str, Exhibit] = {}
         self._lock = threading.RLock()
         self.max_exhibits = max_exhibits
+        self._clear_hooks: list[Any] = []
+
+    def add_clear_hook(self, hook: Any) -> None:
+        """store.clear()（测试复位 / demo seed）时一并回调，例如清空补测单。"""
+        self._clear_hooks.append(hook)
 
     # ------------------------------- 读取 ------------------------------- #
 
@@ -102,6 +107,12 @@ class DictionaryStore:
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
+        # 锁外回调，避免与其它存储形成嵌套加锁
+        for hook in self._clear_hooks:
+            try:
+                hook()
+            except Exception:
+                pass
 
     def replace_all(self, parsed_list: list[ParsedExhibit]) -> dict[str, Any]:
         """整表原子替换：先核对完所有两两冲突，再一次性换入。

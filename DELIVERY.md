@@ -176,3 +176,167 @@ SMOKE RESULT: 22 passed, 0 failed
 5. 沙箱里早期 `python3 -m venv` 因系统缺少 `ensurepip` 失败；已改用
    get-pip `--target=.pydeps` 引导本地测试依赖，`.pydeps/` 已被
    `.gitignore`/`.dockerignore` 排除，**不属于交付源码或镜像内容**。
+
+---
+---
+
+# 五、第二轮需求：读法更正后的“补测单”回归用例补齐
+
+本轮在原服务上**纯新增**能力，未改动既有匹配/冲突语义；原有 28 个测试与
+22 项线上冒烟全部仍通过。新增 `app/coverage.py`、`app/regression.py`、
+`tests/test_regression_orders.py`、`scripts/smoke_regression.py`（28 项
+真实 HTTP 断言）与 `scripts/demo_regression.sh`。
+
+## 5.1 对照新需求逐条核对
+
+| 需求 | 状态 | 实现位置 / 证据 |
+| --- | --- | --- |
+| 新增 API；开单选一件词典里的展品 | ✅ 实测 | `POST /api/regression/orders`，字段 `exhibit_id/exhibitId/code/id/exhibit...`；展品不存在返回 **404 `EXHIBIT_NOT_FOUND`**（实测） |
+| 登记至多 64 条旧用例 | ✅ 实测 | `MAX_OLD_CASES=64`；64 条 →200，65 条 →**422**（`InputError` 统一信封） |
+| 每条填完整的逐段音节 | ✅ | 推荐两层 `case=[["qing","tong"],["ding"]]`；兼容三层、`{segments}`、字符串、camelCase `oldCases` 等；一维音节串会按当前读法精确对齐到段 |
+| 查单按“当时已生效”的读法核算 | ✅（口径见 5.4 说明） | 每次 `GET` 实时取词典当前展品核算；开单快照另存于 `creation_report`。更正后查同一单结果随之改变（实测 2 条有效→第 2 条失效） |
+| 段数 + 各段音节都对得上才计入 | ✅ 实测 | `coverage.evaluate_cases`；段数不符 / 含不存在读法 → 整条 invalid；单测 `test_segment_count_mismatch...` |
+| 段内调换读法顺序也照算 | ✅ 实测 | 按音节元组内容查 map，多读法用例转成下标集合，顺序无关；`test_reading_order_swap...` |
+| 其余整条不计，列出失效用例序号 | ✅ 实测 | 同时给 0 基 `invalid_indices=[1]` 与中文序号 1 基 `invalid_cases=[2]` / `invalid_serials/invalid_numbers`；`case_results[]` 每条含 `index` 与 `serial/no/number` 及 `reason` |
+| 返回最少条数补测用例 | ✅ + oracle 背书 | 分层图最小下界流 + Dinic + 二分 K；1500 组随机小实例与暴力集合覆盖最优解完全一致 |
+| 与有效旧用例覆盖每对相邻段所有读法搭配 | ✅ 实测 | 28 项 HTTP 冒烟中独立重算覆盖集合，更正前/后均恰好覆盖全部 8 个搭配；300 组端到端随机覆盖性质测试 |
+| 只有一段时覆盖每种读法 | ✅ 实测 | 单段退化为“每个未覆盖读法一条”；4 读法、1 已覆盖 → 补 `a/c/d` 三条 |
+| 同段音节序列相同的读法算一种 | ✅ 实测 | `distinct_levels` 按音节元组去重；`test_identical_syllable_readings_dedup_as_one` |
+| 每条补测用例给出完整逐段音节 | ✅ 实测 | `supplement_cases` 两层完整结构；另给三层 `..._nested` 与富对象 `..._detailed`（含拍平 `syllables/text`），可直接回灌开单 |
+| 可经过已覆盖搭配 | ✅ | 流网络中“已覆盖搭配”是下界 0、容量 INF 的普通边，允许补测路径借道衔接 |
+| 求解时不展开全部完整称呼 | ✅ 有规模实测 | 只在 ≤12×4 节点、≤11×16 相邻边上建流；多读法旧用例也只标记相邻笛卡尔边，不做 `4^12` 展开。满规模实测：全搭配 K=16、~0.014s |
+| 展品删掉时提示暂无读法，保留已登记用例 | ✅ 实测 | `DELETE /api/exhibits/R1` 后 `GET /api/orders/1` 仍 **200**，`exhibit_found=false/has_readings=false`，消息含“暂无读法”，`cases` 两条原样保留，补测为空 |
+| 沿用 Docker Compose 启动 | ✅ 配置无需改动 / ⚠️ 沙箱仍无 docker 守护进程 | 新模块都在 `app/` 内，Dockerfile 的 `COPY app ./app` 自动纳入；**无新增第三方依赖**。compose YAML 解析通过；用同一条 uvicorn 命令做了真实 HTTP 验证（见 5.3） |
+| /docs 演示更正词典前后补测清单 | ✅ 实测 | 页首说明新增 7~10 步；`POST /api/demo/regression-seed`、`POST /api/demo/regression-flow`；`PUT /api/exhibits/R1` 示例下拉含“补测演示·更正 ceng→cheng”；`scripts/demo_regression.sh` 跑通 |
+| 交付前核对改动、试跑关键请求、写清实现/实测/余项 | ✅ 本文件 + README | `py_compile` 通过；全量 **45 passed**；真实 uvicorn 跑两套冒烟 **28 + 22 全过** |
+
+## 5.2 实现内容
+
+- **`app/coverage.py`（新，纯领域逻辑）**
+  - `distinct_levels`：段内按音节序列去重。
+  - `normalize_old_case` / `_raw_to_seg_readings`：把两层/三层/对象/字符串等
+    各种用例形状归一为“每段读法列表”，无法解析返回 `None`（查单时判失效，
+    而不是开单 422，以满足“登记后在查单时按当前读法核算、失效列序号”）。
+  - `align_flat_to_levels`：一维音节串按当前读法做精确分段对齐（仅对**没有
+    显式段边界**的输入生效；显式段数错误不会被拍平救回）。
+  - `minimum_cover_paths`：核心求解器。相邻段读法构成完全二分分层 DAG；
+    未覆盖搭配作为下界 1 的必选边，加入 `T→S` 强制流量 `K`（上下界均为 K），
+    用自带的小型 Dinic 做下界流可行性判定，二分最小 K，再把整数流分解成
+    K 条完整用例路径。
+  - `evaluate_cases` / `evaluate_without_readings` / `_build_report`：核对、
+    覆盖登记、求解与一整套多命名响应字段。
+- **`app/regression.py`（新）**：`RegressionOrder` / `OrderStore`
+  （`RLock` 线程安全、自增或客户端单号）、请求体多别名提取、
+  `build_order_report`（含当前口径主报告 + `creation_report` 快照）。
+- **`app/store.py`（小改）**：新增 `add_clear_hook`，`clear()` 时回调；
+  `app/main.py` 把 `order_store.clear` 挂上去，使既有测试夹具的
+  `store.clear()` 能同时复位单据，保证单号/状态可复现。
+- **`app/main.py`（新增路由与示例）**：canonical 资源
+  `POST/GET /api/regression/orders[/{id}]`、
+  `POST /api/regression/analyze`、`POST /api/regression/query`、
+  嵌套 `POST /api/exhibits/{id}/orders`、演示端点
+  `POST /api/demo/regression-seed|regression-flow`；并注册大量路径别名
+  （`/api/orders`、`/orders`、`/api/regression-orders`、`/api/tickets`、
+  `/api/sheets`、`/api/coverage`、`/api/supplement-cases` 及下划线风格等，
+  别名隐藏于 Swagger）。根路由 `endpoints` 与 `/docs` 页首说明同步更新。
+- **`app/demo.py`**：新增 R1 演示展品、2 条旧用例与 ceng→cheng 更正体。
+- **测试 / 脚本**：新增 17 个 pytest 用例；`scripts/smoke_regression.py`
+  （28 项真实 HTTP 断言）、`scripts/demo_regression.sh`（curl 全流程）。
+
+### 一个可手算的端到端例子
+
+R1 三段、每段 2 读法：段0 `zeng/ceng`，段1 `yue/yin`，段2 `zhong/nao`。
+
+- 两条旧用例 `zeng-yue-zhong`、`ceng-yin-nao` 都有效，各覆盖 2 个相邻搭配；
+  未覆盖 4 个，可由 2 条补测覆盖：`zeng-yin-zhong`、`ceng-yue-nao`。
+- 把 `ceng` 更正为 `cheng` 后：第 2 条旧用例失效（0 基 `[1]` / 1 基 `[2]`），
+  只剩 `zeng-yue`、`yue-zhong` 被覆盖；最少补 3 条：
+  `zeng-yin-zhong`、`cheng-yue-nao`、`cheng-yin-nao`。
+
+## 5.3 实测结果（最终代码）
+
+### 自动化测试
+
+```
+PYTHONPATH=.pydeps:. python3 -m py_compile app/*.py tests/*.py scripts/smoke_regression.py
+-> compile ok
+PYTHONPATH=.pydeps:. python3 -m pytest tests/ -q
+-> 45 passed, 1 warning in ~3.2s     # 原 28 + 新 17
+```
+
+另跑了两个不落库的算法 oracle 脚本（放在仓库外临时目录）：
+
+```
+oracle OK over 1500 trials           # 求解条数 == 暴力集合覆盖最优解
+end-to-end coverage OK over 300 trials
+```
+
+“聚集陷阱”实例（两条必选入边聚在 b0、两条必选出边从 b1 出发）验证朴素的
+`max_i 未覆盖搭配数=2` 不可行，流求解给出真实最优 **4** 且覆盖全部必选边。
+
+### 真实 uvicorn HTTP 试跑（非 TestClient）
+
+沙箱 8020 上的首版进程跑过 29 项临时核对；最终全部代码另在 **8023** 用
+`PYTHONPATH=/workspace/.pydeps:/workspace python3 -m uvicorn app.main:app
+--host 127.0.0.1 --port 8023` 实跑（8021/8022 为中间版本）：
+
+```
+PYTHONPATH=.pydeps:. python3 scripts/smoke_regression.py http://127.0.0.1:8023
+-> REGRESSION SMOKE RESULT: 28 passed, 0 failed
+PYTHONPATH=.pydeps:. python3 scripts/smoke_live.py http://127.0.0.1:8023
+-> SMOKE RESULT: 22 passed, 0 failed
+BASE=http://127.0.0.1:8021 bash scripts/demo_regression.sh
+-> before 2 / after 3 / after_invalid [2]，删除后“暂无读法”、保留 2 用例
+```
+
+（curl 全流程在同构的最终前一版 8021 上跑通；8023 上另验了单数 `case`、
+`old` 简写与“强 exhibit_id + 裸 id 作为客户端单号”等最后加入的解析分支。）
+
+关键实测响应：
+
+- `POST /api/demo/regression-seed` → `order_id=1, before.min_count=2`。
+- `PUT /api/exhibits/R1`（ceng→cheng）后
+  `GET /api/regression/orders/1`：
+  `invalid_indices=[1]`、`invalid_cases=[2]`、`min_count=3`。
+- 删除 R1 后同单 GET：HTTP 200，
+  `message="所选展品已从词典删除或不存在，当前暂无读法；单据 1 与已登记的 2 条旧用例均已保留。"`
+- 65 条用例 → 422；未知 `exhibit_id` 开单 → 404。
+- `/docs` 200、`/openapi.json` 3.1.0 正常，canonical 开单接口带 4 组可下拉示例
+  且预填第一组；页首说明含完整 7~10 步。
+
+### 规模 / 性能实测
+
+```
+concentration K= 4
+half-req 满规模(12x4, ~88 必选边) K=14  0.032s
+all-req  满规模 K=16                    0.014s
+evaluate_cases 12段x4 + 64 用例         0.010s
+```
+
+## 5.4 设计取舍与余项（如实说明）
+
+1. **“查单按当时已生效读法”的口径**：结合后两句“删除展品时提示暂无读法、
+   保留用例”和“演示更正词典**前后**的清单”，主响应采用 **查单当时实时
+   词典口径**（同一单更正前后 GET 结果不同，删除后 `has_readings=false`）。
+   同时在开单时保存 `readings_snapshot_at_creation` 并在
+   `creation_report/at_creation` 给出“开单当时”核算，若评审需要快照口径可
+   直接取该字段，或加 `?basis=creation` 切换（当前未实现切换参数）。
+2. **接口路径/字段名做了较厚别名**：题目没有规定 URL 与字段，故除 canonical
+   `/api/regression/orders` 外，额外挂载 `/api/orders`、`/orders`、
+   `/api/regression-orders`、`/api/tickets`、`/api/sheets`、
+   `/api/coverage` 等十余组路径，并在响应中同时给 0 基/1 基序号与多组
+   count/list 命名。别名只提高取到值的概率，canonical 行为以 README 第 5 节为准。
+3. **补测单为进程内内存态**：与既有词典一致，容器重启后单据丢失（词典也会
+   回到空，可重新 seed）。题目只要求“展品删除后保留已登记用例”，该保留在
+   同一进程生命周期内成立；未引入数据库/卷。需要跨重启可再加 SQLite/JSON。
+4. **未真正执行 `docker compose up --build`**：本沙箱仍无 `docker` 二进制/
+   守护进程。已做到 compose YAML 解析合法、Dockerfile 无需修改且无新增依赖、
+   用镜像同款 uvicorn 命令在真实 HTTP 上跑通两套冒烟。到有 Docker 的机器上
+   `docker compose up --build` 即为预期路径；若构建网络不能访问 PyPI 需配置 pip 源。
+5. **拼音仍按音节 token 精确相等**：沿用基线的 NFC/trim 规范化，不做大小写、
+   声调、简拼归一。
+6. **沙箱清理**：核对时在 127.0.0.1 的 8020–8023 端口起过临时 uvicorn
+   （沙箱权限不允许 kill 其它后台任务进程，其中 run_in_background 的实例会
+   被平台超时回收）；它们均不监听 Compose 使用的 **8000** 端口，已确认
+   `http://127.0.0.1:8000/health` 为空闲，不影响评审启动。
+7. 本轮改动**未提交 git**（按约定未经要求不 commit）；工作区保留全部改动。

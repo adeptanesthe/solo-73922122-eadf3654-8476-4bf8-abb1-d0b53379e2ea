@@ -56,3 +56,40 @@ CORRECTION_B: dict[str, Any] = {
     "name": "后母戊鼎(另一笔冲突更正)",
     "segments": [[["hou", "mu", "wu", "ding"]]],
 }
+
+# --------------------------------------------------------------------------- #
+# 补测单演示：3 段 × 每段 2 种读法，音节与 E01~E03 完全不相交，避免冲突。
+#
+# 段0 zeng/ceng，段1 yue/yin，段2 zhong/nao。
+# 两条旧用例分别走 (zeng,yue,zhong) 与 (ceng,yin,nao)，
+# 只覆盖 4 个相邻搭配中的各 1 个 -> 更正前最少补 2 条：
+#   zeng-yin-zhong、ceng-yue-nao。
+# 把 ceng 更正为 cheng 后，第 2 条旧用例失效，最少补 3 条。
+# --------------------------------------------------------------------------- #
+
+REGRESSION_DEMO_EXHIBIT: dict[str, Any] = {
+    "id": "R1",
+    "name": "曾侯乙编钟(补测演示)",
+    "segments": [
+        [["zeng"], ["ceng"]],
+        [["yue"], ["yin"]],
+        [["zhong"], ["nao"]],
+    ],
+}
+
+# 两层写法：每条用例 = 逐段音节（段 -> 该段音节序列）
+REGRESSION_DEMO_CASES: list[list[list[str]]] = [
+    [["zeng"], ["yue"], ["zhong"]],
+    [["ceng"], ["yin"], ["nao"]],
+]
+
+# 更正词典：段0 的第二种读法 ceng -> cheng
+REGRESSION_DEMO_CORRECTION: dict[str, Any] = {
+    "id": "R1",
+    "name": "曾侯乙编钟(读法更正 ceng->cheng)",
+    "segments": [
+        [["zeng"], ["cheng"]],
+        [["yue"], ["yin"]],
+        [["zhong"], ["nao"]],
+    ],
+}
