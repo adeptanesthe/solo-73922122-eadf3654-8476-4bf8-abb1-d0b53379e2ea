@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地依赖目录（本沙箱用 get-pip --target 生成，不入库/不入镜像）
+.pydeps/
+.venv/
+venv/
+
+# 运行产物
+*.log

@@ -1,0 +1,17 @@
+.git
+.gitignore
+.pydeps
+.venv
+venv
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+scripts/
+/tmp/
+*.log
+Dockerfile
+docker-compose.yml
+.dockerignore
+README.md
+DELIVERY.md
